@@ -1,0 +1,109 @@
+name: Build APK
+
+# Simpan file ini di: .github/workflows/build.yml
+# Struktur repo yang diharapkan:
+#   game_space/            <- isi ZIP (AndroidManifest.xml, classes*.dex, assets/, res/, resources.arsc, ...)
+#   .github/workflows/build.yml
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  APP_DIR: game_space          # folder berisi isi APK
+  APK_NAME: game_space
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write          # untuk upload ke Release saat tag v*
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cari build-tools Android
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          echo "Build-tools: $BT"
+          echo "BT=$BT" >> "$GITHUB_ENV"
+
+      - name: Cek struktur
+        run: |
+          test -f "$APP_DIR/AndroidManifest.xml" || { echo "AndroidManifest.xml tidak ada di $APP_DIR"; exit 1; }
+          test -f "$APP_DIR/resources.arsc"      || { echo "resources.arsc tidak ada di $APP_DIR"; exit 1; }
+          ls "$APP_DIR"/classes*.dex
+
+      - name: Rakit APK (belum ditandatangani)
+        run: |
+          cd "$APP_DIR"
+          rm -f ../unsigned.apk
+          # resources.arsc wajib disimpan TANPA kompresi (-0)
+          zip -0 -X ../unsigned.apk resources.arsc
+          zip -r -X -9 ../unsigned.apk . -x resources.arsc -x ".git/*" -x "*.DS_Store"
+
+      - name: Zipalign
+        run: |
+          "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
+          "$BT/zipalign" -c -v 4 aligned.apk | tail -n 3
+
+      - name: Siapkan keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "Memakai keystore dari Secrets"
+            echo "$KEYSTORE_BASE64" | base64 -d > release.jks
+            {
+              echo "KS_PASS=$KEYSTORE_PASSWORD"
+              echo "KS_ALIAS=$KEY_ALIAS"
+              echo "KEY_PASS=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+            } >> "$GITHUB_ENV"
+          else
+            echo "Secrets tidak ada, membuat keystore debug sementara"
+            keytool -genkeypair -v -keystore release.jks -storetype PKCS12 \
+              -alias debugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=Game Space Debug, O=Debug, C=ID"
+            {
+              echo "KS_PASS=android"
+              echo "KS_ALIAS=debugkey"
+              echo "KEY_PASS=android"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: Sign APK
+        run: |
+          "$BT/apksigner" sign \
+            --ks release.jks \
+            --ks-key-alias "$KS_ALIAS" \
+            --ks-pass pass:"$KS_PASS" \
+            --key-pass pass:"$KEY_PASS" \
+            --out "${APK_NAME}.apk" aligned.apk
+          "$BT/apksigner" verify --verbose "${APK_NAME}.apk"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APK_NAME }}-apk
+          path: ${{ env.APK_NAME }}.apk
+          if-no-files-found: error
+
+      - name: Upload ke Release (tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.APK_NAME }}.apk
