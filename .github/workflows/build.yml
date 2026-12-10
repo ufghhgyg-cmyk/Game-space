@@ -1,26 +1,26 @@
 name: Build APK
 
-# Simpan file ini di: .github/workflows/build.yml
-# Struktur repo yang diharapkan:
-#   game_space/            <- isi ZIP (AndroidManifest.xml, classes*.dex, assets/, res/, resources.arsc, ...)
-#   .github/workflows/build.yml
+# Simpan sebagai: .github/workflows/build.yml
+# Struktur repo bebas, salah satu dari:
+#   1) folder game_space/ berisi isi APK
+#   2) isi APK langsung di root repo
+#   3) file .zip (mis. game_space_dock.zip) di repo
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 env:
-  APP_DIR: game_space          # folder berisi isi APK
+  APP_DIR: game_space
   APK_NAME: game_space
 
 jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
-      contents: write          # untuk upload ke Release saat tag v*
+      contents: write
 
     steps:
       - name: Checkout
@@ -32,30 +32,71 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Cari build-tools Android
+      - name: Siapkan sumber APK
         run: |
-          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          set -euo pipefail
+          rm -rf work && mkdir work
+          if [ -f "$APP_DIR/AndroidManifest.xml" ]; then
+            echo "Sumber: folder $APP_DIR"
+            cp -a "$APP_DIR/." work/
+          elif [ -f AndroidManifest.xml ]; then
+            echo "Sumber: root repo"
+            rsync -a --exclude='.git' --exclude='.github' --exclude='work' ./ work/
+          else
+            Z=$(find . -maxdepth 3 -name '*.zip' -not -path './work/*' | head -n1)
+            if [ -z "$Z" ]; then
+              echo "::error::Tidak ketemu AndroidManifest.xml maupun file .zip di repo"
+              echo "Isi repo:"; find . -maxdepth 2 -not -path './.git/*' | head -50
+              exit 1
+            fi
+            echo "Sumber: $Z"
+            unzip -q "$Z" -d work
+          fi
+          # jika ada folder pembungkus di dalam zip
+          if [ ! -f work/AndroidManifest.xml ]; then
+            M=$(find work -maxdepth 3 -name AndroidManifest.xml | head -n1)
+            [ -n "$M" ] || { echo "::error::AndroidManifest.xml tidak ditemukan"; exit 1; }
+            echo "WORK=$(dirname "$M")" >> "$GITHUB_ENV"
+          else
+            echo "WORK=work" >> "$GITHUB_ENV"
+          fi
+
+      - name: Cek isi
+        run: |
+          set -euo pipefail
+          ls -la "$WORK" | head -30
+          test -f "$WORK/resources.arsc" || { echo "::error::resources.arsc tidak ada"; exit 1; }
+          ls "$WORK"/classes*.dex
+
+      - name: Cari build-tools
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BT=$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -n1 || true)
+          if [ -z "$BT" ]; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" >/dev/null
+            BT="$SDK/build-tools/34.0.0"
+          fi
           echo "Build-tools: $BT"
           echo "BT=$BT" >> "$GITHUB_ENV"
 
-      - name: Cek struktur
+      - name: Rakit APK
         run: |
-          test -f "$APP_DIR/AndroidManifest.xml" || { echo "AndroidManifest.xml tidak ada di $APP_DIR"; exit 1; }
-          test -f "$APP_DIR/resources.arsc"      || { echo "resources.arsc tidak ada di $APP_DIR"; exit 1; }
-          ls "$APP_DIR"/classes*.dex
-
-      - name: Rakit APK (belum ditandatangani)
-        run: |
-          cd "$APP_DIR"
-          rm -f ../unsigned.apk
-          # resources.arsc wajib disimpan TANPA kompresi (-0)
-          zip -0 -X ../unsigned.apk resources.arsc
-          zip -r -X -9 ../unsigned.apk . -x resources.arsc -x ".git/*" -x "*.DS_Store"
+          set -euo pipefail
+          cd "$WORK"
+          # buang tanda tangan lama kalau ada
+          rm -f META-INF/*.SF META-INF/*.RSA META-INF/*.DSA META-INF/*.EC META-INF/MANIFEST.MF
+          rm -f "$GITHUB_WORKSPACE/unsigned.apk"
+          # resources.arsc wajib tanpa kompresi
+          zip -0 -X "$GITHUB_WORKSPACE/unsigned.apk" resources.arsc
+          zip -r -X -9 "$GITHUB_WORKSPACE/unsigned.apk" . -x resources.arsc -x ".git/*" -x "*.DS_Store"
+          unzip -l "$GITHUB_WORKSPACE/unsigned.apk" | tail -n 1
 
       - name: Zipalign
         run: |
+          set -euo pipefail
           "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
-          "$BT/zipalign" -c -v 4 aligned.apk | tail -n 3
+          "$BT/zipalign" -c 4 aligned.apk && echo "Alignment OK"
 
       - name: Siapkan keystore
         env:
@@ -64,34 +105,25 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           if [ -n "$KEYSTORE_BASE64" ]; then
             echo "Memakai keystore dari Secrets"
             echo "$KEYSTORE_BASE64" | base64 -d > release.jks
-            {
-              echo "KS_PASS=$KEYSTORE_PASSWORD"
-              echo "KS_ALIAS=$KEY_ALIAS"
-              echo "KEY_PASS=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
-            } >> "$GITHUB_ENV"
+            { echo "KS_PASS=$KEYSTORE_PASSWORD"; echo "KS_ALIAS=$KEY_ALIAS"; echo "KEY_PASS=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"; } >> "$GITHUB_ENV"
           else
-            echo "Secrets tidak ada, membuat keystore debug sementara"
-            keytool -genkeypair -v -keystore release.jks -storetype PKCS12 \
+            echo "Secrets kosong, membuat keystore debug sementara"
+            keytool -genkeypair -keystore release.jks -storetype PKCS12 \
               -alias debugkey -keyalg RSA -keysize 2048 -validity 10000 \
               -storepass android -keypass android \
               -dname "CN=Game Space Debug, O=Debug, C=ID"
-            {
-              echo "KS_PASS=android"
-              echo "KS_ALIAS=debugkey"
-              echo "KEY_PASS=android"
-            } >> "$GITHUB_ENV"
+            { echo "KS_PASS=android"; echo "KS_ALIAS=debugkey"; echo "KEY_PASS=android"; } >> "$GITHUB_ENV"
           fi
 
       - name: Sign APK
         run: |
-          "$BT/apksigner" sign \
-            --ks release.jks \
-            --ks-key-alias "$KS_ALIAS" \
-            --ks-pass pass:"$KS_PASS" \
-            --key-pass pass:"$KEY_PASS" \
+          set -euo pipefail
+          "$BT/apksigner" sign --ks release.jks --ks-key-alias "$KS_ALIAS" \
+            --ks-pass pass:"$KS_PASS" --key-pass pass:"$KEY_PASS" \
             --out "${APK_NAME}.apk" aligned.apk
           "$BT/apksigner" verify --verbose "${APK_NAME}.apk"
 
@@ -107,3 +139,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ env.APK_NAME }}.apk
+          
